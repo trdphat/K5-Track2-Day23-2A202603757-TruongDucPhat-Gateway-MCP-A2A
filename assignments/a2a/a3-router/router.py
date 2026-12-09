@@ -8,9 +8,15 @@ công ty (danh sách URL từ registry), lập chỉ mục skill → agent, rồ
     task = await router.delegate("refund.request", "hoàn tiền LX-2048 5000000")   # → INPUT_REQUIRED
     task = await router.reply(task, "approve")    # tự gửi về ĐÚNG agent đang giữ task
 
-Việc cần làm (tìm TODO): discover, find, find_by_tag, _client_for, delegate, reply.
+Phần triển khai: discover, find, find_by_tag, _client_for, delegate, reply.
 
 Tự chấm:  pytest -v     (test tự khởi động các agent trong fixture_agents.py)
+
+Thảo luận: registry production có thể là service discovery/DB cấu hình do đội nền
+tảng quản lý; chỉ agent qua xác thực và admission gate mới được đăng ký. Nếu hỗ
+trợ nhiều phiên bản cùng skill, cần chính sách chọn version tương thích, trạng
+thái sức khoẻ và rollout rõ ràng. Reply phải dùng task_owner vì task và trạng thái
+hội thoại thuộc agent đã nhận việc, dù registry thay đổi giữa các lượt.
 """
 
 from __future__ import annotations
@@ -58,37 +64,64 @@ class AgentRouter:
         - URL lỗi (không kết nối được, card hỏng...) → thêm vào self.unreachable, đi tiếp
         - Hai agent KHÁC TÊN cùng khai báo một skill id → raise DuplicateSkillError
         """
-        # TODO A3.1: dùng httpx.AsyncClient(timeout=self.http_timeout) và
-        #            A2ACardResolver(httpx_client=..., base_url=url).get_agent_card()
-        raise NotImplementedError("TODO A3.1: discover")
+        async with httpx.AsyncClient(timeout=self.http_timeout) as http:
+            for url in base_urls:
+                try:
+                    card = await A2ACardResolver(httpx_client=http, base_url=url).get_agent_card()
+                except Exception:
+                    # Discovery is best effort; a malformed or unavailable card
+                    # must not hide healthy agents later in the registry.
+                    self.unreachable.append(url)
+                    continue
+                for skill in card.skills:
+                    owner = self.skill_owner.get(skill.id)
+                    if owner is not None and owner != card.name:
+                        raise DuplicateSkillError(f"Skill {skill.id!r} thuộc cả {owner!r} và {card.name!r}")
+                self.cards[card.name] = card
+                for skill in card.skills:
+                    self.skill_owner[skill.id] = card.name
 
     def find(self, skill_id: str) -> AgentCard:
         """Agent Card của agent sở hữu skill_id; không có → NoAgentFound."""
-        # TODO A3.2
-        raise NotImplementedError("TODO A3.2: find")
+        owner = self.skill_owner.get(skill_id)
+        if owner is None:
+            raise NoAgentFound(f"Không có agent cung cấp skill {skill_id!r}")
+        return self.cards[owner]
 
     def find_by_tag(self, tag: str) -> list[AgentCard]:
         """Mọi agent có ít nhất một skill mang tag này, sắp xếp theo tên; không có → []."""
-        # TODO A3.3
-        raise NotImplementedError("TODO A3.3: find_by_tag")
+        return sorted(
+            (card for card in self.cards.values() if any(tag in skill.tags for skill in card.skills)),
+            key=lambda card: card.name,
+        )
 
     # ---- Giao việc ---------------------------------------------------------------------
     async def _client_for(self, name: str) -> Client:
         """A2A client cho agent `name` — tạo lần đầu bằng create_client(agent=card,
         client_config=ClientConfig(streaming=False)), các lần sau dùng lại từ self.clients."""
-        # TODO A3.4
-        raise NotImplementedError("TODO A3.4: _client_for")
+        if name not in self.clients:
+            card = self.cards.get(name)
+            if card is None:
+                raise NoAgentFound(f"Không có agent {name!r}")
+            self.clients[name] = await create_client(agent=card, client_config=ClientConfig(streaming=False))
+        return self.clients[name]
 
     async def delegate(self, skill_id: str, text: str) -> Task:
         """Tìm agent theo skill, gửi text, GHI NHỚ task thuộc agent nào (self.task_owner)."""
-        # TODO A3.5: dùng self.find, self._client_for và send_message (đã viết sẵn)
-        raise NotImplementedError("TODO A3.5: delegate")
+        card = self.find(skill_id)
+        client = await self._client_for(card.name)
+        task = await send_message(client, text)
+        self.task_owner[task.id] = card.name
+        return task
 
     async def reply(self, task: Task, text: str) -> Task:
         """Gửi lượt trả lời vào CÙNG task, tới ĐÚNG agent đang giữ task.
         Task không do router này giao → NoAgentFound."""
-        # TODO A3.6: send_message(client, text, task_id=task.id, context_id=task.context_id)
-        raise NotImplementedError("TODO A3.6: reply")
+        owner = self.task_owner.get(task.id)
+        if owner is None:
+            raise NoAgentFound(f"Không biết agent sở hữu task {task.id!r}")
+        client = await self._client_for(owner)
+        return await send_message(client, text, task_id=task.id, context_id=task.context_id)
 
     async def close(self) -> None:
         for client in self.clients.values():

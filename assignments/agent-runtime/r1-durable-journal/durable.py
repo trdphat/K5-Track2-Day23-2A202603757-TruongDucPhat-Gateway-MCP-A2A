@@ -9,7 +9,13 @@
     đổi thứ tự / tên bước giữa hai lần chạy → NonDeterminismError.
     Lấy giờ hiện tại cũng phải đi qua journal (run.now()), nếu không mỗi lần replay ra giá trị khác.
 
-Việc cần làm (tìm TODO): DurableRun.__init__, step, now, history.
+Thảo luận:
+  - Thời gian, số ngẫu nhiên và dữ liệu ngoài workflow có thể thay đổi khi replay;
+    ghi chúng qua step giữ nguyên kết quả và nhánh điều khiển của run cũ.
+  - Đổi thứ tự bước làm lịch sử không khớp: run báo NonDeterminismError. Khi nâng
+    phiên bản cần giữ đường chạy cũ hoặc dùng workflow versioning / patching.
+  - Journal chưa bảo vệ cửa sổ sau khi charge_card đã trừ tiền nhưng trước khi
+    kết quả được commit: retry có thể trừ lần nữa. R2 bổ sung ledger và đối soát.
 
 Chạy thử:  python durable.py        (mô phỏng crash rồi chạy lại)
 Tự chấm:   pytest -v
@@ -31,12 +37,20 @@ class DurableRun:
     def __init__(self, db_path: str, run_id: str) -> None:
         self.run_id = run_id
         self._db = sqlite3.connect(db_path)
-        # TODO R1.1: tạo bảng journal nếu chưa có. Gợi ý cột: run_id, seq (thứ tự bước),
-        #            name (tên bước), result (JSON). Khoá chính (run_id, seq).
+        self._db.execute(
+            """CREATE TABLE IF NOT EXISTS journal (
+                run_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                result TEXT NOT NULL,
+                PRIMARY KEY (run_id, seq)
+            )"""
+        )
+        self._db.commit()
         self._seq = 0  # vị trí bước tiếp theo trong lần chạy này
 
     def step(self, name: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        """Chạy fn MỘT LẦN DUY NHẤT cho mỗi (run_id, vị trí bước), kể cả qua nhiều lần restart.
+        """Replay kết quả đã commit cho mỗi (run_id, vị trí bước) qua restart.
 
         - Journal đã có bước ở vị trí này:
             tên khớp   → trả kết quả đã lưu (json.loads), KHÔNG gọi fn
@@ -45,18 +59,38 @@ class DurableRun:
           nếu thành công → ghi kết quả (json.dumps) + commit, rồi trả về.
         - Giá trị trả về lần đầu phải GIỐNG HỆT lúc replay (gợi ý: trả json.loads(json.dumps(...))).
         """
-        # TODO R1.2
-        raise NotImplementedError("TODO R1.2: step")
+        row = self._db.execute(
+            "SELECT name, result FROM journal WHERE run_id = ? AND seq = ?",
+            (self.run_id, self._seq),
+        ).fetchone()
+        if row is not None:
+            recorded_name, serialized = row
+            if recorded_name != name:
+                raise NonDeterminismError(
+                    f"Run {self.run_id!r}, step {self._seq}: "
+                    f"expected {recorded_name!r}, got {name!r}"
+                )
+        else:
+            # An exception leaves this position unrecorded so a retry can run it.
+            serialized = json.dumps(fn(*args, **kwargs))
+            with self._db:
+                self._db.execute(
+                    "INSERT INTO journal (run_id, seq, name, result) VALUES (?, ?, ?, ?)",
+                    (self.run_id, self._seq, name, serialized),
+                )
+        self._seq += 1
+        return json.loads(serialized)
 
     def now(self) -> float:
         """Thời điểm hiện tại, nhưng đi qua journal để replay ra cùng một giá trị."""
-        # TODO R1.3: một dòng
-        raise NotImplementedError("TODO R1.3: now")
+        return self.step("now", time.time)
 
     def history(self) -> list[tuple[int, str]]:
         """Danh sách (seq, name) đã ghi của run này, theo thứ tự seq."""
-        # TODO R1.4
-        raise NotImplementedError("TODO R1.4: history")
+        return self._db.execute(
+            "SELECT seq, name FROM journal WHERE run_id = ? ORDER BY seq",
+            (self.run_id,),
+        ).fetchall()
 
     def close(self) -> None:
         self._db.close()
